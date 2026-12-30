@@ -208,6 +208,15 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Client<T> {
                 return Err((Error::ConnectionLost, self));
             };
 
+            if matches!(
+                res.parsed(),
+                Response::Data {
+                    status: imap_proto::Status::Bye,
+                    ..
+                }
+            ) {
+                return Err((Error::ConnectionLost, self));
+            }
             if let Response::Done {
                 status,
                 code,
@@ -220,20 +229,20 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Client<T> {
                     self
                 );
 
-                if *tag == id {
-                    let capabilities =
-                        if let Some(imap_proto::types::ResponseCode::Capabilities(capabilities)) =
-                            code
-                        {
-                            use crate::types::{Capabilities, Capability};
-                            let capability_set: HashSet<Capability> =
-                                capabilities.iter().map(Capability::from).collect();
-                            Some(Capabilities(capability_set))
-                        } else {
-                            None
-                        };
-                    return Ok((Session::new(self.conn), capabilities));
+                if *tag != id {
+                    return Err((Error::ConnectionLost, self));
                 }
+                let capabilities =
+                    if let Some(imap_proto::types::ResponseCode::Capabilities(capabilities)) = code
+                    {
+                        use crate::types::{Capabilities, Capability};
+                        let capability_set: HashSet<Capability> =
+                            capabilities.iter().map(Capability::from).collect();
+                        Some(Capabilities(capability_set))
+                    } else {
+                        None
+                    };
+                return Ok((Session::new(self.conn), capabilities));
             }
         }
     }
@@ -359,7 +368,10 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Client<T> {
                     );
                 }
                 _ => {
-                    ok_or_unauth_client_err!(self.check_done_ok_from(&id, None, res).await, self);
+                    ok_or_unauth_client_err!(
+                        self.check_done_ok_from(&id, None, res, false).await,
+                        self
+                    );
                     return Ok(Session::new(self.conn));
                 }
             }
@@ -399,6 +411,9 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     /// in RFC 3501](https://tools.ietf.org/html/rfc3501#section-7). This means that if run commands,
     /// you *may* see additional untagged `RECENT`, `EXISTS`, `FETCH`, and `EXPUNGE` responses.
     /// You can get them from the `unsolicited_responses` channel of the [`Session`](struct.Session.html).
+    ///
+    /// Returns data only after the matching tagged OK. Refusal, BYE, premature
+    /// EOF, I/O errors and foreign completion tags fail the command.
     pub async fn select<S: AsRef<str>>(&mut self, mailbox_name: S) -> Result<Mailbox> {
         // TODO: also note READ/WRITE vs READ-only mode!
         let id = self
@@ -416,6 +431,9 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
 
     /// Selects a mailbox with `(CONDSTORE)` parameter as defined in
     /// [RFC 7162](https://www.rfc-editor.org/rfc/rfc7162.html#section-3.1.8).
+    ///
+    /// Returns data only after the matching tagged OK. Refusal, BYE, premature
+    /// EOF, I/O errors and foreign completion tags fail the command.
     pub async fn select_condstore<S: AsRef<str>>(&mut self, mailbox_name: S) -> Result<Mailbox> {
         let id = self
             .run_command(&format!(
@@ -718,6 +736,11 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     /// The [`EXPUNGE` command](https://tools.ietf.org/html/rfc3501#section-6.4.3) permanently
     /// removes all messages that have [`Flag::Deleted`] set from the currently selected mailbox.
     /// The message sequence number of each message that is removed is returned.
+    ///
+    /// Drain the stream to its end to verify completion. A matching tagged OK
+    /// ends it normally; refusal, BYE, premature EOF (including inside a literal),
+    /// I/O errors or a foreign completion tag yield one terminal error. Items
+    /// received before that error are partial and must not be treated as a full reply.
     pub async fn expunge(&mut self) -> Result<impl Stream<Item = Result<Seq>> + '_ + Send> {
         let id = self.run_command("EXPUNGE").await?;
         let res = parse_expunge(
@@ -750,6 +773,11 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     ///
     /// Alternatively, the client may fall back to using just [`Session::expunge`], risking the
     /// unintended removal of some messages.
+    ///
+    /// Drain the stream to its end to verify completion. A matching tagged OK
+    /// ends it normally; refusal, BYE, premature EOF (including inside a literal),
+    /// I/O errors or a foreign completion tag yield one terminal error. Items
+    /// received before that error are partial and must not be treated as a full reply.
     pub async fn uid_expunge<S: AsRef<str>>(
         &mut self,
         uid_set: S,
@@ -1033,6 +1061,11 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     /// arguments with wildcards.  The criteria for omitting `INBOX` is whether `SELECT INBOX` will
     /// return failure; it is not relevant whether the user's real `INBOX` resides on this or some
     /// other server.
+    ///
+    /// Drain the stream to its end to verify completion. A matching tagged OK
+    /// ends it normally; refusal, BYE, premature EOF (including inside a literal),
+    /// I/O errors or a foreign completion tag yield one terminal error. Items
+    /// received before that error are partial and must not be treated as a full reply.
     pub async fn list(
         &mut self,
         reference_name: Option<&str>,
@@ -1069,6 +1102,11 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     ///
     /// The server will not unilaterally remove an existing mailbox name from the subscription list
     /// even if a mailbox by that name no longer exists.
+    ///
+    /// Drain the stream to its end to verify completion. A matching tagged OK
+    /// ends it normally; refusal, BYE, premature EOF (including inside a literal),
+    /// I/O errors or a foreign completion tag yield one terminal error. Items
+    /// received before that error are partial and must not be treated as a full reply.
     pub async fn lsub(
         &mut self,
         reference_name: Option<&str>,
@@ -1124,6 +1162,9 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     ///  - `UNSEEN`: The number of messages which do not have [`Flag::Seen`] set.
     ///
     /// `data_items` is a space-separated list enclosed in parentheses.
+    ///
+    /// Returns data only after the matching tagged OK. Refusal, BYE, premature
+    /// EOF, I/O errors and foreign completion tags fail the command.
     pub async fn status<S1: AsRef<str>, S2: AsRef<str>>(
         &mut self,
         mailbox_name: S1,
@@ -1218,7 +1259,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
         self.stream.as_mut().write_all(b"\r\n").await?;
         self.stream.flush().await?;
         self.conn
-            .check_done_ok(&id, Some(self.unsolicited_responses_tx.clone()))
+            .check_done_ok(&id, Some(self.unsolicited_responses_tx.clone()), false)
             .await?;
         Ok(())
     }
@@ -1477,7 +1518,8 @@ impl<T: Read + Write + Unpin + fmt::Debug> Connection<T> {
         unsolicited: Option<channel::Sender<UnsolicitedResponse>>,
     ) -> Result<()> {
         let id = self.run_command(command).await?;
-        self.check_done_ok(&id, unsolicited).await?;
+        self.check_done_ok(&id, unsolicited, command.eq_ignore_ascii_case("LOGOUT"))
+            .await?;
 
         Ok(())
     }
@@ -1486,9 +1528,13 @@ impl<T: Read + Write + Unpin + fmt::Debug> Connection<T> {
         &mut self,
         id: &RequestId,
         unsolicited: Option<channel::Sender<UnsolicitedResponse>>,
+        allow_bye: bool,
     ) -> Result<()> {
         match self.stream.try_next().await? {
-            Some(first_res) => self.check_done_ok_from(id, unsolicited, first_res).await,
+            Some(first_res) => {
+                self.check_done_ok_from(id, unsolicited, first_res, allow_bye)
+                    .await
+            }
             _ => Err(Error::ConnectionLost),
         }
     }
@@ -1498,8 +1544,22 @@ impl<T: Read + Write + Unpin + fmt::Debug> Connection<T> {
         id: &RequestId,
         unsolicited: Option<channel::Sender<UnsolicitedResponse>>,
         mut response: ResponseData,
+        allow_bye: bool,
     ) -> Result<()> {
         loop {
+            // BYE is terminal for every command except LOGOUT, whose normal
+            // response includes BYE before the matching tagged completion.
+            if !allow_bye
+                && matches!(
+                    response.parsed(),
+                    Response::Data {
+                        status: imap_proto::Status::Bye,
+                        ..
+                    }
+                )
+            {
+                return Err(Error::ConnectionLost);
+            }
             if let Response::Done {
                 status,
                 code,
@@ -1509,9 +1569,10 @@ impl<T: Read + Write + Unpin + fmt::Debug> Connection<T> {
             {
                 self.check_status_ok(status, code.as_ref(), information.as_deref())?;
 
-                if tag == id {
-                    return Ok(());
+                if tag != id {
+                    return Err(Error::ConnectionLost);
                 }
+                return Ok(());
             }
 
             if let Some(unsolicited) = unsolicited.clone() {
@@ -2199,10 +2260,8 @@ mod tests {
     #[cfg_attr(feature = "runtime-async-std", async_std::test)]
     async fn matching_ok_leaves_the_next_reply_unread() {
         for uid in [false, true] {
-            // An unrelated completion must not end the FETCH; the next
-            // command's tagged NO must not be consumed by this command.
-            let response =
-                b"A0009 OK unrelated\r\n* 1 FETCH (UID 1)\r\nA0001 OK done\r\nA0002 NO refused\r\n";
+            // The next command's tagged NO must not be consumed by FETCH.
+            let response = b"* 1 FETCH (UID 1)\r\nA0001 OK done\r\nA0002 NO refused\r\n";
             let mut session = mock_session!(MockStream::new(response.to_vec()).with_clean_eof());
             {
                 let mut stream = if uid {
@@ -2219,20 +2278,187 @@ mod tests {
 
     #[cfg_attr(feature = "runtime-tokio", tokio::test)]
     #[cfg_attr(feature = "runtime-async-std", async_std::test)]
-    async fn uid_search_unordered() {
+    async fn authentication_append_and_logout_require_complete_replies() {
+        struct Auth;
+        impl Authenticator for Auth {
+            type Response = &'static [u8];
+            fn process(&mut self, _: &[u8]) -> Self::Response {
+                b"fixture"
+            }
+        }
+        for ending in [
+            "",
+            "A0001 O",
+            "A0001 NO refused\r\n",
+            "A0001 BAD refused\r\n",
+            "A0002 OK foreign\r\nA0001 OK done\r\n",
+            "A0001 OK done\r\n",
+            "* BYE closing\r\nA0001 OK done\r\n",
+            "* 1 EXISTS\r\n* BYE closing\r\nA0001 OK done\r\n",
+        ] {
+            let normal = ending == "A0001 OK done\r\n";
+            let client = mock_client!(MockStream::new(ending.as_bytes().to_vec()).with_clean_eof());
+            assert_eq!(
+                client.login("u", "p").await.is_ok(),
+                normal,
+                "LOGIN {ending:?}"
+            );
+            let client = mock_client!(MockStream::new(ending.as_bytes().to_vec()).with_clean_eof());
+            assert_eq!(
+                client.authenticate_sasl_ir("PLAIN", Auth).await.is_ok(),
+                normal,
+                "AUTHENTICATE {ending:?}"
+            );
+            let mut session = mock_session!(
+                MockStream::new(format!("+ ready\r\n{ending}").into_bytes()).with_clean_eof()
+            );
+            assert_eq!(
+                session
+                    .append("INBOX", None, None, b"message")
+                    .await
+                    .is_ok(),
+                normal,
+                "APPEND {ending:?}"
+            );
+            let mut session =
+                mock_session!(MockStream::new(ending.as_bytes().to_vec()).with_clean_eof());
+            // LOGOUT uniquely expects an untagged BYE before its tagged OK.
+            assert_eq!(
+                session.logout().await.is_ok(),
+                normal || ending.contains("* BYE"),
+                "LOGOUT {ending:?}"
+            );
+        }
+    }
+
+    // Every streaming command must expose exactly one terminal error, including
+    // errors from decoding an incomplete line or literal, and remain fused.
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn listing_and_expunge_require_complete_replies() {
+        for command in ["LIST", "LSUB", "EXPUNGE", "UID EXPUNGE"] {
+            let item = if command.ends_with("EXPUNGE") {
+                "* 1 EXPUNGE\r\n".to_owned()
+            } else {
+                format!("* {command} () \"/\" INBOX\r\n")
+            };
+            for ending in [
+                "A0001 NO refused\r\n",
+                "A0001 BAD refused\r\n",
+                "* BYE closing\r\n",
+                "",
+                "A0001 O",
+                "* LIST () \"/\" {10}\r\nab",
+                "A0002 OK foreign\r\nA0001 OK done\r\n",
+                "A0001 OK done\r\n",
+            ] {
+                for clean_eof in [false, true] {
+                    let mock = MockStream::new(format!("{item}{ending}").into_bytes());
+                    let mock = if clean_eof {
+                        mock.with_clean_eof()
+                    } else {
+                        mock
+                    };
+                    let mut session = mock_session!(mock);
+                    let mut stream = match command {
+                        "LIST" => session
+                            .list(None, Some("*"))
+                            .await
+                            .unwrap()
+                            .map(|v| v.map(|_| ()))
+                            .boxed(),
+                        "LSUB" => session
+                            .lsub(None, Some("*"))
+                            .await
+                            .unwrap()
+                            .map(|v| v.map(|_| ()))
+                            .boxed(),
+                        "EXPUNGE" => session
+                            .expunge()
+                            .await
+                            .unwrap()
+                            .map(|v| v.map(|_| ()))
+                            .boxed(),
+                        _ => session
+                            .uid_expunge("1:*")
+                            .await
+                            .unwrap()
+                            .map(|v| v.map(|_| ()))
+                            .boxed(),
+                    };
+                    assert!(stream.next().await.unwrap().is_ok(), "{command}");
+                    if ending != "A0001 OK done\r\n" {
+                        assert!(
+                            stream.next().await.unwrap().is_err(),
+                            "{command}: {ending:?}"
+                        );
+                    }
+                    assert!(stream.next().await.is_none(), "{command}: {ending:?}");
+                    assert!(stream.next().await.is_none(), "{command}: must stay fused");
+                }
+            }
+        }
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn fetch_io_error_mid_literal_is_emitted_once() {
+        // Without clean_eof, MockStream emits an actual I/O error after these
+        // bytes. Continuing after that error must not emit ConnectionLost.
+        let mut session = mock_session!(MockStream::new(b"* 1 FETCH (BODY[] {10}\r\nab".to_vec()));
+        let mut stream = session.uid_fetch("1", "BODY[]").await.unwrap().boxed();
+        assert!(matches!(stream.next().await, Some(Err(Error::Io(_)))));
+        assert!(stream.next().await.is_none());
+        assert!(stream.next().await.is_none());
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn mailbox_commands_require_complete_replies() {
+        for command in ["SELECT", "SELECT CONDSTORE", "STATUS"] {
+            for ending in [
+                "",
+                "* BYE closing\r\n",
+                "A0002 OK foreign\r\nA0001 OK done\r\n",
+                "A0001 NO refused\r\n",
+                "A0001 BAD refused\r\n",
+                "A0001 OK done\r\n",
+            ] {
+                let mut session = mock_session!(
+                    MockStream::new(format!("* 1 EXISTS\r\n{ending}").into_bytes())
+                        .with_clean_eof()
+                );
+                let result = match command {
+                    "SELECT" => session.select("INBOX").await,
+                    "SELECT CONDSTORE" => session.select_condstore("INBOX").await,
+                    _ => session.status("INBOX", "(MESSAGES)").await,
+                };
+                assert_eq!(
+                    result.is_ok(),
+                    ending == "A0001 OK done\r\n",
+                    "{command}: {ending:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn uid_search_rejects_foreign_completion() {
         let response = b"* SEARCH 1 2 3 4 5\r\n\
             A0002 OK CAPABILITY completed\r\n\
             A0001 OK Search completed\r\n"
             .to_vec();
         let mock_stream = MockStream::new(response);
         let mut session = mock_session!(mock_stream);
-        let ids = session.uid_search("Unseen").await.unwrap();
-        let ids: HashSet<Uid> = ids.iter().cloned().collect();
+        assert!(matches!(
+            session.uid_search("Unseen").await,
+            Err(Error::ConnectionLost)
+        ));
         assert!(
             session.stream.inner.written_buf == b"A0001 UID SEARCH Unseen\r\n".to_vec(),
             "Invalid search command"
         );
-        assert_eq!(ids, [1, 2, 3, 4, 5].iter().cloned().collect());
     }
 
     #[cfg_attr(feature = "runtime-tokio", tokio::test)]

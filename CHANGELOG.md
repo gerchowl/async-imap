@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- LIST/LSUB and EXPUNGE/UID EXPUNGE streams require the matching tagged OK;
+  refusals, BYE, premature EOF and I/O errors produce one terminal error.
+- SELECT and STATUS reject incomplete replies. Authentication, APPEND and
+  generic completion checks reject foreign tags and unexpected BYE; LOGOUT
+  still accepts its normal BYE before the tagged OK.
+- Complete-reply streams remain terminated when polled again, including after
+  an I/O error inside a literal.
+
 ## [0.11.3] - 2026-07-17
 
 - Add `login_with_capabilities()` to `LOGIN` and get capabilities from the response at the same time.

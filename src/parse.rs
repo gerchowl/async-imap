@@ -17,7 +17,7 @@ pub(crate) fn parse_names<T: Stream<Item = io::Result<ResponseData>> + Unpin + S
     use futures_util::{FutureExt, StreamExt};
 
     StreamExt::filter_map(
-        StreamExt::take_while(stream, move |res| filter(res, &command_tag)),
+        complete_responses(stream, unsolicited.clone(), command_tag),
         move |resp| {
             let unsolicited = unsolicited.clone();
             async move {
@@ -32,7 +32,7 @@ pub(crate) fn parse_names<T: Stream<Item = io::Result<ResponseData>> + Unpin + S
                             None
                         }
                     },
-                    Err(err) => Some(Err(err.into())),
+                    Err(err) => Some(Err(err)),
                 }
             }
             .boxed()
@@ -98,6 +98,7 @@ fn complete_responses<T: Stream<Item = io::Result<ResponseData>> + Unpin + Send>
                     };
                     Some((Err(error), (stream, true)))
                 }
+                Response::Done { .. } => Some((Err(Error::ConnectionLost), (stream, true))),
                 Response::Data {
                     status: Status::Bye,
                     information,
@@ -117,6 +118,7 @@ fn complete_responses<T: Stream<Item = io::Result<ResponseData>> + Unpin + Send>
             }
         }
     })
+    .fuse()
     .boxed()
 }
 
@@ -157,33 +159,9 @@ pub(crate) async fn parse_status<T: Stream<Item = io::Result<ResponseData>> + Un
 ) -> Result<Mailbox> {
     let mut mbox = Mailbox::default();
 
-    while let Some(resp) = stream.try_next().await? {
+    let mut responses = complete_responses(stream, unsolicited.clone(), command_tag);
+    while let Some(resp) = responses.try_next().await? {
         match resp.parsed() {
-            Response::Done {
-                tag,
-                status,
-                code,
-                information,
-                ..
-            } if tag == &command_tag => {
-                use imap_proto::Status;
-                match status {
-                    Status::Ok => {
-                        break;
-                    }
-                    Status::Bad => {
-                        return Err(Error::Bad(format!("code: {code:?}, info: {information:?}")));
-                    }
-                    Status::No => {
-                        return Err(Error::No(format!("code: {code:?}, info: {information:?}")));
-                    }
-                    _ => {
-                        return Err(Error::Io(io::Error::other(format!(
-                            "status: {status:?}, code: {code:?}, information: {information:?}"
-                        ))));
-                    }
-                }
-            }
             Response::MailboxData(MailboxDatum::Status { mailbox, status })
                 if mailbox == expected_mailbox =>
             {
@@ -220,7 +198,7 @@ pub(crate) fn parse_expunge<T: Stream<Item = io::Result<ResponseData>> + Unpin +
     use futures_util::StreamExt;
 
     StreamExt::filter_map(
-        StreamExt::take_while(stream, move |res| filter(res, &command_tag)),
+        complete_responses(stream, unsolicited.clone(), command_tag),
         move |resp| {
             let unsolicited = unsolicited.clone();
 
@@ -233,7 +211,7 @@ pub(crate) fn parse_expunge<T: Stream<Item = io::Result<ResponseData>> + Unpin +
                             None
                         }
                     },
-                    Err(err) => Some(Err(err.into())),
+                    Err(err) => Some(Err(err)),
                 }
             }
         },
@@ -283,40 +261,16 @@ pub(crate) async fn parse_noop<T: Stream<Item = io::Result<ResponseData>> + Unpi
     Ok(())
 }
 
-pub(crate) async fn parse_mailbox<T: Stream<Item = io::Result<ResponseData>> + Unpin>(
+pub(crate) async fn parse_mailbox<T: Stream<Item = io::Result<ResponseData>> + Unpin + Send>(
     stream: &mut T,
     unsolicited: channel::Sender<UnsolicitedResponse>,
     command_tag: RequestId,
 ) -> Result<Mailbox> {
     let mut mailbox = Mailbox::default();
 
-    while let Some(resp) = stream.try_next().await? {
+    let mut responses = complete_responses(stream, unsolicited.clone(), command_tag);
+    while let Some(resp) = responses.try_next().await? {
         match resp.parsed() {
-            Response::Done {
-                tag,
-                status,
-                code,
-                information,
-                ..
-            } if tag == &command_tag => {
-                use imap_proto::Status;
-                match status {
-                    Status::Ok => {
-                        break;
-                    }
-                    Status::Bad => {
-                        return Err(Error::Bad(format!("code: {code:?}, info: {information:?}")));
-                    }
-                    Status::No => {
-                        return Err(Error::No(format!("code: {code:?}, info: {information:?}")));
-                    }
-                    _ => {
-                        return Err(Error::Io(io::Error::other(format!(
-                            "status: {status:?}, code: {code:?}, information: {information:?}"
-                        ))));
-                    }
-                }
-            }
             Response::Data {
                 status,
                 code,
@@ -559,7 +513,10 @@ mod tests {
     #[cfg_attr(feature = "runtime-async-std", async_std::test)]
     async fn parse_names_test() {
         let (send, recv) = bounded(10);
-        let responses = input_stream(&["* LIST (\\HasNoChildren) \".\" \"INBOX\"\r\n"]);
+        let responses = input_stream(&[
+            "* LIST (\\HasNoChildren) \".\" \"INBOX\"\r\n",
+            "A0001 OK completed\r\n",
+        ]);
         let mut stream = async_std::stream::from_iter(responses);
 
         let id = RequestId("A0001".into());
@@ -655,6 +612,7 @@ mod tests {
         let responses = input_stream(&[
             "* LIST (\\HasNoChildren) \".\" \"INBOX\"\r\n",
             "* 4 EXPUNGE\r\n",
+            "A0001 OK completed\r\n",
         ]);
         let mut stream = async_std::stream::from_iter(responses);
 
