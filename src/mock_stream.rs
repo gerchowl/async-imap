@@ -15,6 +15,7 @@ pub struct MockStream {
     pub written_buf: Vec<u8>,
     err_on_read: bool,
     eof_on_read: bool,
+    clean_eof: bool,
     read_delay: usize,
 }
 
@@ -30,6 +31,12 @@ impl MockStream {
 
     pub fn with_eof(mut self) -> MockStream {
         self.eof_on_read = true;
+        self
+    }
+
+    /// Return a clean EOF after consuming the supplied response bytes.
+    pub fn with_clean_eof(mut self) -> MockStream {
+        self.clean_eof = true;
         self
     }
 
@@ -56,6 +63,9 @@ impl Read for MockStream {
         }
         if self.err_on_read {
             return Poll::Ready(Err(Error::new(ErrorKind::Other, "MockStream Error")));
+        }
+        if self.clean_eof && self.read_pos >= self.read_buf.len() {
+            return Poll::Ready(Ok(()));
         }
         if self.read_pos >= self.read_buf.len() {
             return Poll::Ready(Err(Error::new(ErrorKind::UnexpectedEof, "EOF")));
@@ -104,6 +114,9 @@ impl Read for MockStream {
         }
         if self.err_on_read {
             return Poll::Ready(Err(Error::other("MockStream Error")));
+        }
+        if self.clean_eof && self.read_pos >= self.read_buf.len() {
+            return Poll::Ready(Ok(0));
         }
         if self.read_pos >= self.read_buf.len() {
             return Poll::Ready(Err(Error::new(ErrorKind::UnexpectedEof, "EOF")));

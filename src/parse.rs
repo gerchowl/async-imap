@@ -61,6 +61,65 @@ pub(crate) fn filter_sync(res: &io::Result<ResponseData>, command_tag: &RequestI
     }
 }
 
+/// Read through the matching tagged OK. Refusals, BYE and EOF terminate
+/// with one error, so callers cannot mistake partial data for a full reply.
+fn complete_responses<T: Stream<Item = io::Result<ResponseData>> + Unpin + Send>(
+    stream: &mut T,
+    unsolicited: channel::Sender<UnsolicitedResponse>,
+    command_tag: RequestId,
+) -> impl Stream<Item = Result<ResponseData>> + Send + Unpin + '_ {
+    use imap_proto::Status;
+    futures_util::stream::unfold((stream, false), move |(stream, ended)| {
+        let command_tag = command_tag.clone();
+        let unsolicited = unsolicited.clone();
+        async move {
+            if ended {
+                return None;
+            }
+            let response = match stream.next().await {
+                Some(Ok(response)) => response,
+                Some(Err(error)) => return Some((Err(error.into()), (stream, true))),
+                None => return Some((Err(Error::ConnectionLost), (stream, true))),
+            };
+            match response.parsed() {
+                Response::Done {
+                    tag,
+                    status,
+                    code,
+                    information,
+                } if tag == &command_tag => {
+                    let error = match status {
+                        Status::Ok => return None,
+                        Status::No => Error::No(format!("code: {code:?}, info: {information:?}")),
+                        Status::Bad => Error::Bad(format!("code: {code:?}, info: {information:?}")),
+                        _ => Error::Io(io::Error::other(format!(
+                            "unexpected completion: {response:?}"
+                        ))),
+                    };
+                    Some((Err(error), (stream, true)))
+                }
+                Response::Data {
+                    status: Status::Bye,
+                    information,
+                    ..
+                } => {
+                    let error = Error::Io(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        format!(
+                            "server said BYE: {}",
+                            information.as_deref().unwrap_or_default()
+                        ),
+                    ));
+                    handle_unilateral(response, unsolicited);
+                    Some((Err(error), (stream, true)))
+                }
+                _ => Some((Ok(response), (stream, false))),
+            }
+        }
+    })
+    .boxed()
+}
+
 pub(crate) fn parse_fetches<T: Stream<Item = io::Result<ResponseData>> + Unpin + Send>(
     stream: &mut T,
     unsolicited: channel::Sender<UnsolicitedResponse>,
@@ -69,7 +128,7 @@ pub(crate) fn parse_fetches<T: Stream<Item = io::Result<ResponseData>> + Unpin +
     use futures_util::{FutureExt, StreamExt};
 
     StreamExt::filter_map(
-        StreamExt::take_while(stream, move |res| filter(res, &command_tag)),
+        complete_responses(stream, unsolicited.clone(), command_tag),
         move |resp| {
             let unsolicited = unsolicited.clone();
 
@@ -82,7 +141,7 @@ pub(crate) fn parse_fetches<T: Stream<Item = io::Result<ResponseData>> + Unpin +
                             None
                         }
                     },
-                    Err(err) => Some(Err(err.into())),
+                    Err(err) => Some(Err(err)),
                 }
             }
             .boxed()
@@ -331,18 +390,15 @@ pub(crate) async fn parse_mailbox<T: Stream<Item = io::Result<ResponseData>> + U
     Ok(mailbox)
 }
 
-pub(crate) async fn parse_ids<T: Stream<Item = io::Result<ResponseData>> + Unpin>(
+pub(crate) async fn parse_ids<T: Stream<Item = io::Result<ResponseData>> + Unpin + Send>(
     stream: &mut T,
     unsolicited: channel::Sender<UnsolicitedResponse>,
     command_tag: RequestId,
 ) -> Result<HashSet<u32>> {
     let mut ids: HashSet<u32> = HashSet::new();
 
-    while let Some(resp) = stream
-        .take_while(|res| filter(res, &command_tag))
-        .try_next()
-        .await?
-    {
+    let mut responses = complete_responses(stream, unsolicited.clone(), command_tag);
+    while let Some(resp) = responses.try_next().await? {
         match resp.parsed() {
             Response::MailboxData(MailboxDatum::Search(cs)) => {
                 for c in cs {
@@ -525,7 +581,7 @@ mod tests {
     #[cfg_attr(feature = "runtime-async-std", async_std::test)]
     async fn parse_fetches_empty() {
         let (send, recv) = bounded(10);
-        let responses = input_stream(&[]);
+        let responses = input_stream(&["a OK completed\r\n"]);
         let mut stream = async_std::stream::from_iter(responses);
         let id = RequestId("a".into());
 
@@ -544,6 +600,7 @@ mod tests {
         let responses = input_stream(&[
             "* 24 FETCH (FLAGS (\\Seen) UID 4827943)\r\n",
             "* 25 FETCH (FLAGS (\\Seen))\r\n",
+            "a OK completed\r\n",
         ]);
         let mut stream = async_std::stream::from_iter(responses);
         let id = RequestId("a".into());
@@ -572,7 +629,11 @@ mod tests {
     async fn parse_fetches_w_unilateral() {
         // https://github.com/mattnenterprise/rust-imap/issues/81
         let (send, recv) = bounded(10);
-        let responses = input_stream(&["* 37 FETCH (UID 74)\r\n", "* 1 RECENT\r\n"]);
+        let responses = input_stream(&[
+            "* 37 FETCH (UID 74)\r\n",
+            "* 1 RECENT\r\n",
+            "a OK completed\r\n",
+        ]);
         let mut stream = async_std::stream::from_iter(responses);
         let id = RequestId("a".into());
 
@@ -658,6 +719,7 @@ mod tests {
             "* SEARCH 23 42 4711\r\n",
             "* 1 RECENT\r\n",
             "* STATUS INBOX (MESSAGES 10 UIDNEXT 11 UIDVALIDITY 1408806928 UNSEEN 0)\r\n",
+            "A0001 OK completed\r\n",
         ]);
         let mut stream = async_std::stream::from_iter(responses);
 
@@ -688,6 +750,7 @@ mod tests {
         let responses = input_stream(&[
             "* SEARCH 1600 1698 1739 1781 1795 1885 1891 1892 1893 1898 1899 1901 1911 1926 1932 1933 1993 1994 2007 2032 2033 2041 2053 2062 2063 2065 2066 2072 2078 2079 2082 2084 2095 2100 2101 2102 2103 2104 2107 2116 2120 2135 2138 2154 2163 2168 2172 2189 2193 2198 2199 2205 2212 2213 2221 2227 2267 2275 2276 2295 2300 2328 2330 2332 2333 2334\r\n",
             "* SEARCH 2335 2336 2337 2338 2339 2341 2342 2347 2349 2350 2358 2359 2362 2369 2371 2372 2373 2374 2375 2376 2377 2378 2379 2380 2381 2382 2383 2384 2385 2386 2390 2392 2397 2400 2401 2403 2405 2409 2411 2414 2417 2419 2420 2424 2426 2428 2439 2454 2456 2467 2468 2469 2490 2515 2519 2520 2521\r\n",
+            "A0001 OK completed\r\n",
         ]);
         let mut stream = async_std::stream::from_iter(responses);
 
@@ -719,7 +782,7 @@ mod tests {
     #[cfg_attr(feature = "runtime-async-std", async_std::test)]
     async fn parse_ids_search() {
         let (send, recv) = bounded(10);
-        let responses = input_stream(&["* SEARCH\r\n"]);
+        let responses = input_stream(&["* SEARCH\r\n", "A0001 OK completed\r\n"]);
         let mut stream = async_std::stream::from_iter(responses);
 
         let id = RequestId("A0001".into());

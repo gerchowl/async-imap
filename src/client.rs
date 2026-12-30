@@ -509,6 +509,11 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     ///  - `RFC822.HEADER`: Functionally equivalent to `BODY.PEEK[HEADER]`.
     ///  - `RFC822.SIZE`: The [RFC-2822](https://tools.ietf.org/html/rfc2822) size of the message.
     ///  - `UID`: The unique identifier for the message.
+    ///
+    /// The stream must be consumed to its end to prove completion. It yields a
+    /// final error on tagged NO/BAD, BYE, or EOF before the matching tagged OK.
+    /// Earlier items may contain partial results; dropping the stream early
+    /// does not validate completion. BYE and EOF leave the session unusable.
     pub async fn fetch<S1, S2>(
         &mut self,
         sequence_set: S1,
@@ -536,6 +541,9 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
 
     /// Equivalent to [`Session::fetch`], except that all identifiers in `uid_set` are
     /// [`Uid`]s. See also the [`UID` command](https://tools.ietf.org/html/rfc3501#section-6.4.8).
+    ///
+    /// As with [`Session::fetch`], consume through the final item to detect a
+    /// refused or truncated reply, even after successfully receiving messages.
     pub async fn uid_fetch<S1, S2>(
         &mut self,
         uid_set: S1,
@@ -1259,6 +1267,10 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     ///
     ///  - `BEFORE <date>`: Messages whose internal date (disregarding time and timezone) is earlier than the specified date.
     ///  - `SINCE <date>`: Messages whose internal date (disregarding time and timezone) is within or later than the specified date.
+    ///
+    /// Returns results only after the matching tagged OK. Tagged NO/BAD,
+    /// BYE, and EOF before that completion return an error instead of partial
+    /// identifiers. BYE and EOF leave the session unusable.
     pub async fn search<S: AsRef<str>>(&mut self, query: S) -> Result<HashSet<Seq>> {
         let id = self
             .run_command(&format!("SEARCH {}", query.as_ref()))
@@ -1276,6 +1288,8 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     /// Equivalent to [`Session::search`], except that the returned identifiers
     /// are [`Uid`] instead of [`Seq`]. See also the [`UID`
     /// command](https://tools.ietf.org/html/rfc3501#section-6.4.8).
+    ///
+    /// Like [`Session::search`], this rejects refused or incomplete replies.
     pub async fn uid_search<S: AsRef<str>>(&mut self, query: S) -> Result<HashSet<Uid>> {
         let id = self
             .run_command(&format!("UID SEARCH {}", query.as_ref()))
@@ -1970,6 +1984,237 @@ mod tests {
             "Invalid search command"
         );
         assert_eq!(ids, [1, 2, 3, 4, 5].iter().cloned().collect());
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn uid_search_no_is_an_error() {
+        for uid in [false, true] {
+            let mut session = mock_session!(
+                MockStream::new(b"* SEARCH 1 2\r\nA0001 NO refused\r\n".to_vec()).with_clean_eof()
+            );
+            let result = if uid {
+                session.uid_search("ALL").await
+            } else {
+                session.search("ALL").await
+            };
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, Error::No(ref text) if text.contains("refused")),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn uid_search_bad_is_an_error() {
+        for uid in [false, true] {
+            let mut session = mock_session!(
+                MockStream::new(b"* SEARCH 1 2\r\nA0001 BAD invalid\r\n".to_vec()).with_clean_eof()
+            );
+            let result = if uid {
+                session.uid_search("ALL").await
+            } else {
+                session.search("ALL").await
+            };
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, Error::Bad(ref text) if text.contains("invalid")),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn uid_search_eof_is_an_error() {
+        for uid in [false, true] {
+            let mut session =
+                mock_session!(MockStream::new(b"* SEARCH 1 2\r\n".to_vec()).with_clean_eof());
+            let result = if uid {
+                session.uid_search("ALL").await
+            } else {
+                session.search("ALL").await
+            };
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::ConnectionLost), "{error:?}");
+        }
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn uid_search_bye_is_an_error() {
+        for uid in [false, true] {
+            let mut session = mock_session!(
+                MockStream::new(b"* SEARCH 1 2\r\n* BYE closing\r\n".to_vec()).with_clean_eof()
+            );
+            let result = if uid {
+                session.uid_search("ALL").await
+            } else {
+                session.search("ALL").await
+            };
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, Error::Io(ref io) if io.kind() == std::io::ErrorKind::ConnectionAborted && io.to_string().contains("closing")),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn uid_fetch_no_is_an_error() {
+        for uid in [false, true] {
+            let mut session = mock_session!(
+                MockStream::new(b"* 1 FETCH (UID 1 FLAGS ())\r\nA0001 NO refused\r\n".to_vec())
+                    .with_clean_eof()
+            );
+            let mut stream = if uid {
+                session
+                    .uid_fetch("1:*", "(UID FLAGS)")
+                    .await
+                    .unwrap()
+                    .boxed()
+            } else {
+                session.fetch("1:*", "(UID FLAGS)").await.unwrap().boxed()
+            };
+            assert_eq!(stream.next().await.unwrap().unwrap().uid, Some(1));
+            let error = stream.next().await.unwrap().unwrap_err();
+            assert!(
+                matches!(error, Error::No(ref text) if text.contains("refused")),
+                "{error:?}"
+            );
+            assert!(stream.next().await.is_none());
+        }
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn uid_fetch_bad_is_an_error() {
+        for uid in [false, true] {
+            let mut session = mock_session!(
+                MockStream::new(b"* 1 FETCH (UID 1 FLAGS ())\r\nA0001 BAD invalid\r\n".to_vec())
+                    .with_clean_eof()
+            );
+            let mut stream = if uid {
+                session
+                    .uid_fetch("1:*", "(UID FLAGS)")
+                    .await
+                    .unwrap()
+                    .boxed()
+            } else {
+                session.fetch("1:*", "(UID FLAGS)").await.unwrap().boxed()
+            };
+            assert_eq!(stream.next().await.unwrap().unwrap().uid, Some(1));
+            let error = stream.next().await.unwrap().unwrap_err();
+            assert!(
+                matches!(error, Error::Bad(ref text) if text.contains("invalid")),
+                "{error:?}"
+            );
+            assert!(stream.next().await.is_none());
+        }
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn uid_fetch_eof_is_an_error() {
+        for uid in [false, true] {
+            let mut session = mock_session!(
+                MockStream::new(b"* 1 FETCH (UID 1 FLAGS ())\r\n".to_vec()).with_clean_eof()
+            );
+            let mut stream = if uid {
+                session
+                    .uid_fetch("1:*", "(UID FLAGS)")
+                    .await
+                    .unwrap()
+                    .boxed()
+            } else {
+                session.fetch("1:*", "(UID FLAGS)").await.unwrap().boxed()
+            };
+            assert_eq!(stream.next().await.unwrap().unwrap().uid, Some(1));
+            let error = stream.next().await.unwrap().unwrap_err();
+            assert!(matches!(error, Error::ConnectionLost), "{error:?}");
+            assert!(stream.next().await.is_none());
+        }
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn uid_fetch_bye_is_an_error() {
+        for uid in [false, true] {
+            let mut session = mock_session!(
+                MockStream::new(b"* 1 FETCH (UID 1 FLAGS ())\r\n* BYE closing\r\n".to_vec())
+                    .with_clean_eof()
+            );
+            let mut stream = if uid {
+                session
+                    .uid_fetch("1:*", "(UID FLAGS)")
+                    .await
+                    .unwrap()
+                    .boxed()
+            } else {
+                session.fetch("1:*", "(UID FLAGS)").await.unwrap().boxed()
+            };
+            assert_eq!(stream.next().await.unwrap().unwrap().uid, Some(1));
+            let error = stream.next().await.unwrap().unwrap_err();
+            assert!(
+                matches!(error, Error::Io(ref io) if io.kind() == std::io::ErrorKind::ConnectionAborted && io.to_string().contains("closing")),
+                "{error:?}"
+            );
+            assert!(stream.next().await.is_none());
+        }
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn empty_replies_need_the_matching_completion() {
+        for response in [b"".as_slice(), b"A0002 OK another command\r\n".as_slice()] {
+            for uid in [false, true] {
+                let mut session =
+                    mock_session!(MockStream::new(response.to_vec()).with_clean_eof());
+                let result = if uid {
+                    session.uid_search("ALL").await
+                } else {
+                    session.search("ALL").await
+                };
+                assert!(matches!(result, Err(Error::ConnectionLost)));
+                let mut session =
+                    mock_session!(MockStream::new(response.to_vec()).with_clean_eof());
+                let mut stream = if uid {
+                    session.uid_fetch("1:*", "UID").await.unwrap().boxed()
+                } else {
+                    session.fetch("1:*", "UID").await.unwrap().boxed()
+                };
+                assert!(matches!(
+                    stream.next().await,
+                    Some(Err(Error::ConnectionLost))
+                ));
+                assert!(stream.next().await.is_none());
+            }
+        }
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn matching_ok_leaves_the_next_reply_unread() {
+        for uid in [false, true] {
+            // An unrelated completion must not end the FETCH; the next
+            // command's tagged NO must not be consumed by this command.
+            let response =
+                b"A0009 OK unrelated\r\n* 1 FETCH (UID 1)\r\nA0001 OK done\r\nA0002 NO refused\r\n";
+            let mut session = mock_session!(MockStream::new(response.to_vec()).with_clean_eof());
+            {
+                let mut stream = if uid {
+                    session.uid_fetch("1:*", "UID").await.unwrap().boxed()
+                } else {
+                    session.fetch("1:*", "UID").await.unwrap().boxed()
+                };
+                assert_eq!(stream.next().await.unwrap().unwrap().uid, Some(1));
+                assert!(stream.next().await.is_none());
+            }
+            assert!(matches!(session.uid_search("ALL").await, Err(Error::No(_))));
+        }
     }
 
     #[cfg_attr(feature = "runtime-tokio", tokio::test)]
