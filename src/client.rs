@@ -2400,6 +2400,27 @@ mod tests {
 
     #[cfg_attr(feature = "runtime-tokio", tokio::test)]
     #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn append_tagged_no_before_continuation_writes_no_literal() {
+        let mut session = mock_session!(
+            MockStream::new(
+                b"A0001 NO [TRYCREATE] missing mailbox\r\nA0002 OK checked\r\n".to_vec()
+            )
+            .with_clean_eof()
+        );
+        assert!(session.append("INBOX", None, None, b"mail").await.is_err());
+        assert_eq!(
+            session.stream.inner.written_buf,
+            b"A0001 APPEND \"INBOX\" {4}\r\n"
+        );
+        session.check().await.unwrap();
+        assert_eq!(
+            session.stream.inner.written_buf,
+            b"A0001 APPEND \"INBOX\" {4}\r\nA0002 CHECK\r\n"
+        );
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
     async fn append_bye_is_terminal_before_tagged_ok() {
         let mut session = mock_session!(
             MockStream::new(b"+ ready\r\n* BYE closing\r\nA0001 OK appended\r\n".to_vec())
