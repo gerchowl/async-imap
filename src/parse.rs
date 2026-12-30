@@ -302,11 +302,11 @@ pub(crate) async fn parse_mailbox<T: Stream<Item = io::Result<ResponseData>> + U
                             _ => {}
                         }
                     }
-                    Status::Bad => {
-                        return Err(Error::Bad(format!("code: {code:?}, info: {information:?}")));
-                    }
-                    Status::No => {
-                        return Err(Error::No(format!("code: {code:?}, info: {information:?}")));
+                    Status::No | Status::Bad => {
+                        // Untagged status is a warning, not command refusal.
+                        // Drain through the tagged completion so the next
+                        // command cannot consume this command's tagged OK.
+                        handle_unilateral(resp, unsolicited.clone());
                     }
                     _ => {
                         return Err(Error::Io(io::Error::other(format!(

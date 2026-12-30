@@ -414,6 +414,9 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     ///
     /// Returns data only after the matching tagged OK. Refusal, BYE, premature
     /// EOF, I/O errors and foreign completion tags fail the command.
+    ///
+    /// Untagged NO/BAD warnings are forwarded as unsolicited data; only a
+    /// tagged NO/BAD refuses the command. Warnings do not end the reply.
     pub async fn select<S: AsRef<str>>(&mut self, mailbox_name: S) -> Result<Mailbox> {
         // TODO: also note READ/WRITE vs READ-only mode!
         let id = self
@@ -434,6 +437,9 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     ///
     /// Returns data only after the matching tagged OK. Refusal, BYE, premature
     /// EOF, I/O errors and foreign completion tags fail the command.
+    ///
+    /// Untagged NO/BAD warnings are forwarded as unsolicited data; only a
+    /// tagged NO/BAD refuses the command. Warnings do not end the reply.
     pub async fn select_condstore<S: AsRef<str>>(&mut self, mailbox_name: S) -> Result<Mailbox> {
         let id = self
             .run_command(&format!(
@@ -455,6 +461,9 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     /// however, the selected mailbox is identified as read-only. No changes to the permanent state
     /// of the mailbox, including per-user state, will happen in a mailbox opened with `examine`;
     /// in particular, messagess cannot lose [`Flag::Recent`] in an examined mailbox.
+    ///
+    /// Untagged NO/BAD warnings are forwarded as unsolicited data; only a
+    /// tagged NO/BAD refuses the command. Warnings do not end the reply.
     pub async fn examine<S: AsRef<str>>(&mut self, mailbox_name: S) -> Result<Mailbox> {
         let id = self
             .run_command(&format!("EXAMINE {}", validate_str(mailbox_name.as_ref())?))
@@ -1228,6 +1237,9 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     /// Specifically, the server will generally notify the client immediately via an untagged
     /// `EXISTS` response.  If the server does not do so, the client MAY issue a `NOOP` command (or
     /// failing that, a `CHECK` command) after one or more `APPEND` commands.
+    ///
+    /// Untagged NO/BAD warnings are forwarded as unsolicited data; only a
+    /// tagged NO/BAD refuses the command. Warnings do not end the reply.
     pub async fn append(
         &mut self,
         mailbox: impl AsRef<str>,
@@ -1248,12 +1260,22 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
             ))
             .await?;
 
-        let Some(res) = self.read_response().await? else {
-            return Err(Error::Append);
-        };
-        let Response::Continue { .. } = res.parsed() else {
-            return Err(Error::Append);
-        };
+        loop {
+            let Some(res) = self.read_response().await? else {
+                return Err(Error::Append);
+            };
+            match res.parsed() {
+                Response::Continue { .. } => break,
+                // Warnings can precede the literal continuation too. They
+                // neither refuse APPEND nor permit sending the literal yet.
+                Response::Data {
+                    status:
+                        imap_proto::Status::Ok | imap_proto::Status::No | imap_proto::Status::Bad,
+                    ..
+                } => handle_unilateral(res, self.unsolicited_responses_tx.clone()),
+                _ => return Err(Error::Append),
+            }
+        }
 
         self.stream.as_mut().write_all(content).await?;
         self.stream.as_mut().write_all(b"\r\n").await?;
@@ -2329,6 +2351,73 @@ mod tests {
                 "LOGOUT {ending:?}"
             );
         }
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn mailbox_warnings_leave_the_next_command_its_own_reply() {
+        for status in ["NO", "BAD"] {
+            for command in ["SELECT", "CONDSTORE", "EXAMINE"] {
+                let response = format!(
+                    "* 1 EXISTS\r\n* {status} [ALERT] probe warning\r\n* OK [UIDVALIDITY 7] valid\r\n* OK [HIGHESTMODSEQ 9] modseq\r\nA0001 OK selected\r\n* SEARCH 3\r\nA0002 OK searched\r\n"
+                );
+                let mut session =
+                    mock_session!(MockStream::new(response.into_bytes()).with_clean_eof());
+                let mailbox = match command {
+                    "SELECT" => session.select("INBOX").await,
+                    "CONDSTORE" => session.select_condstore("INBOX").await,
+                    _ => session.examine("INBOX").await,
+                }
+                .unwrap();
+                assert_eq!(mailbox.uid_validity, Some(7));
+                assert_eq!(mailbox.highest_modseq, Some(9));
+                let warning = session.unsolicited_responses.try_recv().unwrap();
+                assert!(
+                    matches!(warning, UnsolicitedResponse::Other(ref response) if matches!(response.parsed(), Response::Data { status: imap_proto::Status::No | imap_proto::Status::Bad, .. }))
+                );
+                assert_eq!(session.uid_search("ALL").await.unwrap(), HashSet::from([3]));
+            }
+        }
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn append_warnings_before_continuation_do_not_refuse_the_command() {
+        for status in ["NO", "BAD"] {
+            let response = format!(
+                "* {status} [ALERT] probe warning\r\n+ ready\r\nA0001 OK appended\r\nA0002 OK checked\r\n"
+            );
+            let mut session =
+                mock_session!(MockStream::new(response.into_bytes()).with_clean_eof());
+            session.append("INBOX", None, None, b"mail").await.unwrap();
+            assert!(matches!(
+                session.unsolicited_responses.try_recv().unwrap(),
+                UnsolicitedResponse::Other(_)
+            ));
+            session.check().await.unwrap();
+        }
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn append_bye_is_terminal_before_tagged_ok() {
+        let mut session = mock_session!(
+            MockStream::new(b"+ ready\r\n* BYE closing\r\nA0001 OK appended\r\n".to_vec())
+                .with_clean_eof()
+        );
+        assert!(matches!(
+            session.append("INBOX", None, None, b"mail").await,
+            Err(Error::ConnectionLost)
+        ));
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn only_logout_allows_bye_in_generic_completion() {
+        let mut session = mock_session!(
+            MockStream::new(b"* BYE closing\r\nA0001 OK checked\r\n".to_vec()).with_clean_eof()
+        );
+        assert!(matches!(session.check().await, Err(Error::ConnectionLost)));
     }
 
     // Every streaming command must expose exactly one terminal error, including

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- SELECT/EXAMINE forward untagged NO/BAD warnings and continue through tagged
+  completion, preserving the next command's reply and CONDSTORE state. APPEND
+  also forwards warnings before its literal continuation.
+
 - LIST/LSUB and EXPUNGE/UID EXPUNGE streams require the matching tagged OK;
   refusals, BYE, premature EOF and I/O errors produce one terminal error.
 - SELECT and STATUS reject incomplete replies. Authentication, APPEND and
